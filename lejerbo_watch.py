@@ -7,6 +7,7 @@ Setup:
   python lejerbo_watch.py                         # first run just records current listings
 """
 import hashlib, json, os, re, sys
+from html import unescape
 from html.parser import HTMLParser
 from pathlib import Path
 
@@ -16,15 +17,14 @@ URL = "https://dab-lejerbo.dk/boligsoegende/tidsbegraensede-boliger/"
 STATE = Path(os.environ.get("STATE_FILE", Path(__file__).with_name("seen.json")))
 TOPIC = os.environ.get("NTFY_TOPIC", "")
 # Optional: only notify if the listing text contains one of these (case-insensitive).
-# Example: ["Hillerød", "Glostrup", "Virum"]. Empty = notify for everything.
+# Example: FILTER="Hillerød,Glostrup,Virum". Empty = notify for everything.
 FILTER = [s.strip().lower() for s in os.environ.get("FILTER", "").split(",") if s.strip()]
-
 
 PERIOD = re.compile(r"udlejningsperiode|periode\s*:|^udlejes\s*\d|^udlejes\s+nu")
 
 
 class Lines(HTMLParser):
-    """Flatten HTML into text lines; headings are prefixed with '#'."""
+    """Flatten HTML into text lines (tags AND newlines split lines); headings get '# '."""
     def __init__(self):
         super().__init__()
         self.lines, self.buf, self.head, self.skip = [], "", False, 0
@@ -36,22 +36,27 @@ class Lines(HTMLParser):
         self.buf = ""
 
     def handle_starttag(self, tag, a):
-        if tag in ("script", "style"):
+        if tag in ("script", "style", "template"):
             self.skip += 1
         self.flush()
         if tag in ("h1", "h2", "h3", "h4"):
             self.head = True
 
     def handle_endtag(self, tag):
-        if tag in ("script", "style"):
+        if tag in ("script", "style", "template"):
             self.skip -= 1
         self.flush()
         if tag in ("h1", "h2", "h3", "h4"):
             self.head = False
 
     def handle_data(self, d):
-        if not self.skip:
-            self.buf += d
+        if self.skip:
+            return
+        parts = d.split("\n")
+        for i, part in enumerate(parts):
+            self.buf += part
+            if i < len(parts) - 1:
+                self.flush()
 
 
 def parse(html):
@@ -77,6 +82,40 @@ def parse(html):
     return listings
 
 
+def flat_text(html):
+    html = re.sub(r"(?is)<(script|style|template)\b.*?</\1>", " ", html)
+    text = unescape(re.sub(r"<[^>]+>", " ", html)).replace("\xa0", " ")
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def parse_fallback(html):
+    """Structure-free backup: one listing per 'Husleje' (rent) occurrence."""
+    text = flat_text(html)
+    hits = [m.start() for m in re.finditer(r"Husleje", text)]
+    out = {}
+    for n, s in enumerate(hits):
+        end = hits[n + 1] if n + 1 < len(hits) else len(text)
+        after = text[s:min(end, s + 250)]
+        m = re.search(r"(?i)udlejningsperiode|periode|udlejes", after)
+        if m:
+            after = after[:m.end() + 60]
+        before = text[max(0, s - 45):s]
+        key = hashlib.sha1(re.sub(r"\W+", "", before + after).encode()).hexdigest()
+        out[key] = f"{before}{after}"
+    return out
+
+
+def diagnose(html):
+    low = html.lower()
+    counts = (f"raw html: husleje={low.count('husleje')}, "
+              f"udlejningsperiode={low.count('udlejningsperiode')}, h3={low.count('<h3')}")
+    print(counts)
+    i = low.find("husleje")
+    if i >= 0:
+        print("around first Husleje:", repr(html[max(0, i - 300):i + 300]))
+    return counts
+
+
 def notify(title, body):
     if not TOPIC:
         print(title, body, sep="\n")
@@ -93,13 +132,16 @@ def main():
     r.encoding = "utf-8"
     print("HTTP", r.status_code, "bytes:", len(r.text))
     r.raise_for_status()
+
     current = parse(r.text)
-    print("listings found:", len(current))
+    print("listings found (line parser):", len(current))
+    if not current:
+        current = parse_fallback(r.text)
+        print("listings found (fallback parser):", len(current))
     if not current:  # page layout changed or fetch broken: don't wipe state
-        snippet = re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", r.text))[:300]
-        print("page text starts:", snippet)
+        counts = diagnose(r.text)
         notify("Lejerbo watcher: parse failed",
-               f"0 listings. HTTP {r.status_code}, {len(r.text)} bytes. Page starts: {snippet}")
+               f"0 listings. HTTP {r.status_code}, {len(r.text)} bytes. {counts}")
         sys.exit(1)
 
     first = not STATE.exists()
