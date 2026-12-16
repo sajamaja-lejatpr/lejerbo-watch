@@ -16,9 +16,36 @@ import requests
 URL = "https://dab-lejerbo.dk/boligsoegende/tidsbegraensede-boliger/"
 STATE = Path(os.environ.get("STATE_FILE", Path(__file__).with_name("seen.json")))
 TOPIC = os.environ.get("NTFY_TOPIC", "")
-# Optional: only notify if the listing text contains one of these (case-insensitive).
-# Example: FILTER="Hillerød,Glostrup,Virum". Empty = notify for everything.
-FILTER = [s.strip().lower() for s in os.environ.get("FILTER", "").split(",") if s.strip()]
+# Only notify for Greater Copenhagen by default. Override with env FILTER (comma-separated
+# place names; FILTER="" means notify for everything) and FILTER_ZIPS (e.g. "1000-2999,3400-3520,4100-4100").
+DEFAULT_PLACES = (
+    "København,Frederiksberg,Valby,Vanløse,Brønshøj,Husum,Amager,Nordvest,Nørrebro,Østerbro,Vesterbro,"
+    "Ishøj,Brøndby,Albertslund,Glostrup,Herlev,Ballerup,Måløv,Rødovre,Hvidovre,Avedøre,Vallensbæk,"
+    "Taastrup,Hedehusene,Greve,Lyngby,Virum,Bagsværd,Søborg,Gladsaxe,Buddinge,Værløse,Farum,Birkerød,"
+    "Holte,Hørsholm,Allerød,Hillerød,Rungsted,Nærum,Charlottenlund,Gentofte,Hellerup,Klampenborg,"
+    "Skovlunde,Dragør,Tårnby,Kastrup,Humlebæk,Fredensborg,Kokkedal,Nivå,Bagsvaerd,Ringsted"
+)
+FILTER = [x.strip().lower() for x in os.environ.get("FILTER", DEFAULT_PLACES).split(",") if x.strip()]
+ZIPS = []
+for part in os.environ.get("FILTER_ZIPS", "1000-2999,3400-3520,4100-4100").split(","):
+    if "-" in part:
+        a, b = part.split("-", 1)
+        ZIPS.append((int(a), int(b)))
+
+
+def wanted(text):
+    """True if the listing is in the wanted area (by place name or by a postcode like '2635 Ishøj')."""
+    if not FILTER:
+        return True
+    low = text.lower()
+    if any(f in low for f in FILTER):
+        return True
+    for m in re.finditer(r"\b(\d{4}) [A-ZÆØÅ][a-zæøå]", text):
+        z = int(m.group(1))
+        if any(a <= z <= b for a, b in ZIPS):
+            return True
+    return False
+
 
 PERIOD = re.compile(r"udlejningsperiode|periode\s*:|^udlejes\s*\d|^udlejes\s+nu")
 
@@ -182,7 +209,7 @@ def main():
     if first:
         notify("Lejerbo watcher started", f"Tracking {len(current)} current listings.")
         return
-    new = {k: v for k, v in new.items() if not FILTER or any(f in v.lower() for f in FILTER)}
+    new = {k: v for k, v in new.items() if wanted(v)}
     for text in new.values():
         notify("New Lejerbo listing", text[:900])
 
