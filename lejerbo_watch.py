@@ -2,7 +2,7 @@
 """Notify (via ntfy.sh push) when new listings appear on dab-lejerbo.dk.
 
 Setup:
-  pip install requests
+  pip install requests playwright && playwright install --with-deps chromium
   export NTFY_TOPIC=some-long-random-topic-name   # install the ntfy app, subscribe to it
   python lejerbo_watch.py                         # first run just records current listings
 """
@@ -124,6 +124,29 @@ def notify(title, body):
                   headers={"Title": title, "Click": URL, "Priority": "high"}, timeout=20)
 
 
+def render(url):
+    """Load the page in a real headless browser so JavaScript-loaded listings appear."""
+    from playwright.sync_api import sync_playwright
+    with sync_playwright() as p:
+        browser = p.chromium.launch()
+        page = browser.new_page(locale="da-DK")
+        seen_urls = []
+        page.on("response", lambda resp: seen_urls.append(
+            f"{resp.status} {resp.request.resource_type} {resp.url[:140]}")
+            if resp.request.resource_type in ("xhr", "fetch", "document") else None)
+        page.goto(url, wait_until="networkidle", timeout=60000)
+        try:
+            page.wait_for_function("document.body.innerText.includes('Husleje')", timeout=30000)
+        except Exception:
+            print("no 'Husleje' text appeared within 30s")
+        html = "\n".join(f.content() for f in page.frames)
+        browser.close()
+    print("network calls seen:")
+    for u in seen_urls[:15]:
+        print("  ", u)
+    return html
+
+
 def main():
     r = requests.get(URL, timeout=30, headers={
         "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36",
@@ -133,15 +156,22 @@ def main():
     print("HTTP", r.status_code, "bytes:", len(r.text))
     r.raise_for_status()
 
-    current = parse(r.text)
-    print("listings found (line parser):", len(current))
+    html = r.text
+    current = parse(html)
+    print("listings found (plain download):", len(current))
+    if not current and "husleje" not in html.lower():
+        print("listings are not in the plain download -> rendering with a browser")
+        html = render(URL)
+        print("rendered bytes:", len(html))
+        current = parse(html)
+        print("listings found (rendered, line parser):", len(current))
     if not current:
-        current = parse_fallback(r.text)
+        current = parse_fallback(html)
         print("listings found (fallback parser):", len(current))
     if not current:  # page layout changed or fetch broken: don't wipe state
-        counts = diagnose(r.text)
+        counts = diagnose(html)
         notify("Lejerbo watcher: parse failed",
-               f"0 listings. HTTP {r.status_code}, {len(r.text)} bytes. {counts}")
+               f"0 listings. HTTP {r.status_code}, {len(html)} bytes. {counts}")
         sys.exit(1)
 
     first = not STATE.exists()
