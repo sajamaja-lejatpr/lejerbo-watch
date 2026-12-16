@@ -20,6 +20,9 @@ TOPIC = os.environ.get("NTFY_TOPIC", "")
 FILTER = [s.strip().lower() for s in os.environ.get("FILTER", "").split(",") if s.strip()]
 
 
+PERIOD = re.compile(r"udlejningsperiode|periode\s*:|^udlejes\s*\d|^udlejes\s+nu")
+
+
 class Lines(HTMLParser):
     """Flatten HTML into text lines; headings are prefixed with '#'."""
     def __init__(self):
@@ -52,6 +55,7 @@ class Lines(HTMLParser):
 
 
 def parse(html):
+    html = html.replace("\xa0", " ").replace("&nbsp;", " ")
     p = Lines()
     p.feed(html)
     p.flush()
@@ -62,7 +66,7 @@ def parse(html):
             dept, block = ln[2:], []
         elif low.startswith("læs mere"):
             block = []
-        elif "udlejningsperiode" in low or "periode:" in low:
+        elif PERIOD.search(low):
             if any("husleje" in b.lower() for b in block):
                 text = " | ".join(block + [ln])
                 key = hashlib.sha1(f"{dept}|{text}".encode()).hexdigest()
@@ -82,11 +86,20 @@ def notify(title, body):
 
 
 def main():
-    r = requests.get(URL, timeout=30, headers={"User-Agent": "Mozilla/5.0 (personal listing watcher)"})
+    r = requests.get(URL, timeout=30, headers={
+        "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36",
+        "Accept-Language": "da-DK,da;q=0.9,en;q=0.5",
+    })
+    r.encoding = "utf-8"
+    print("HTTP", r.status_code, "bytes:", len(r.text))
     r.raise_for_status()
     current = parse(r.text)
+    print("listings found:", len(current))
     if not current:  # page layout changed or fetch broken: don't wipe state
-        notify("Lejerbo watcher: parse failed", "0 listings found - check the script.")
+        snippet = re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", r.text))[:300]
+        print("page text starts:", snippet)
+        notify("Lejerbo watcher: parse failed",
+               f"0 listings. HTTP {r.status_code}, {len(r.text)} bytes. Page starts: {snippet}")
         sys.exit(1)
 
     first = not STATE.exists()
