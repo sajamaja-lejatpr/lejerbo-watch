@@ -161,9 +161,9 @@ def render(url):
         page.on("response", lambda resp: seen_urls.append(
             f"{resp.status} {resp.request.resource_type} {resp.url[:140]}")
             if resp.request.resource_type in ("xhr", "fetch", "document") else None)
-        page.goto(url, wait_until="networkidle", timeout=60000)
+        page.goto(url, wait_until="domcontentloaded", timeout=45000)
         try:
-            page.wait_for_function("document.body.innerText.includes('Husleje')", timeout=30000)
+            page.wait_for_function("document.body.innerText.includes('Husleje')", timeout=40000)
         except Exception:
             print("no 'Husleje' text appeared within 30s")
         html = "\n".join(f.content() for f in page.frames)
@@ -174,21 +174,39 @@ def render(url):
     return html
 
 
-def main():
+def with_retries(fn, what, attempts=3):
+    """Run fn(); on a temporary error wait a few seconds and try again."""
+    import time
+    for i in range(1, attempts + 1):
+        try:
+            return fn()
+        except Exception as e:
+            print(f"{what}: attempt {i}/{attempts} failed: {type(e).__name__}: {str(e)[:200]}")
+            if i == attempts:
+                raise
+            time.sleep(5)
+
+
+def fetch_plain():
     r = requests.get(URL, timeout=30, headers={
         "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36",
         "Accept-Language": "da-DK,da;q=0.9,en;q=0.5",
     })
     r.encoding = "utf-8"
-    print("HTTP", r.status_code, "bytes:", len(r.text))
     r.raise_for_status()
+    return r
+
+
+def main():
+    r = with_retries(fetch_plain, "plain download")
+    print("HTTP", r.status_code, "bytes:", len(r.text))
 
     html = r.text
     current = parse(html)
     print("listings found (plain download):", len(current))
     if not current and "husleje" not in html.lower():
         print("listings are not in the plain download -> rendering with a browser")
-        html = render(URL)
+        html = with_retries(lambda: render(URL), "browser render")
         print("rendered bytes:", len(html))
         current = parse(html)
         print("listings found (rendered, line parser):", len(current))
